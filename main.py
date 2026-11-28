@@ -19,7 +19,7 @@ import signal
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 import aiohttp
@@ -60,13 +60,14 @@ logger = logging.getLogger("ashh_bot")
 BOT_NAME = "ASHH BOT"
 DEFAULT_PORT = 10000
 CONFIG_FILE_PATH = Path(os.environ.get("ASHH_CONFIG_PATH", "config.json"))
-MAX_CONCURRENT_DOWNLOADS = int(os.environ.get("ASHH_MAX_CONCURRENT", "3"))
+MAX_CONCURRENT_DOWNLOADS = int(os.environ.get("ASHH_MAX_CONCURRENT", "5"))
 DOWNLOAD_TIMEOUT_SECONDS = int(os.environ.get("ASHH_DOWNLOAD_TIMEOUT", "120"))
 MAX_LOCAL_FILESIZE_BYTES = 100 * 1024 * 1024  # 100 MB safety cap for Render free tier
 DUPLICATE_COOLDOWN_SECONDS = 15
 RATE_LIMIT_MAX_REQUESTS = 3
 RATE_LIMIT_WINDOW_SECONDS = 20
 DEFAULT_DISCORD_UPLOAD_LIMIT = 10 * 1024 * 1024  # 10 MB safe fallback
+PROGRESS_UPDATE_INTERVAL = 1.5  # Seconds between Discord progress embed edits
 
 URL_REGEX = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
 
@@ -207,6 +208,55 @@ def classify_content_type(files: list[Path], fallback: str = "Media") -> str:
     return fallback
 
 
+def build_progress_bar(percent: float, length: int = 12) -> str:
+    """Render a sleek unicode progress bar."""
+    clamped = max(0.0, min(100.0, percent))
+    filled = int(round((clamped / 100.0) * length))
+    return "█" * filled + "░" * (length - filled)
+
+
+def build_progress_embed(
+    requester: discord.abc.User,
+    platform: str,
+    stage: str,
+    percent: float = 0.0,
+    downloaded_bytes: int = 0,
+    total_bytes: int = 0,
+    speed_bps: float | None = None,
+    eta_seconds: int | None = None,
+) -> discord.Embed:
+    """Build a live-updating download progress embed."""
+    bar = build_progress_bar(percent)
+    lines = [f"`[{bar}]` **{percent:.1f}%**"]
+
+    if total_bytes > 0:
+        dl_mb = downloaded_bytes / (1024 * 1024)
+        tot_mb = total_bytes / (1024 * 1024)
+        lines.append(f"📦 **Size:** `{dl_mb:.1f} MB / {tot_mb:.1f} MB`")
+    elif downloaded_bytes > 0:
+        dl_mb = downloaded_bytes / (1024 * 1024)
+        lines.append(f"📦 **Downloaded:** `{dl_mb:.1f} MB`")
+
+    stats: list[str] = []
+    if speed_bps and speed_bps > 0:
+        speed_mb = speed_bps / (1024 * 1024)
+        stats.append(f"⚡ `{speed_mb:.2f} MB/s`")
+    if eta_seconds is not None and eta_seconds >= 0:
+        stats.append(f"⏳ `ETA {eta_seconds}s`")
+    if stats:
+        lines.append(" • ".join(stats))
+
+    embed = discord.Embed(
+        title=f"{BOT_NAME} — {stage}",
+        description="\n".join(lines),
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(name="Requested by", value=requester.mention, inline=True)
+    embed.add_field(name="Platform", value=platform, inline=True)
+    embed.set_footer(text=f"{BOT_NAME} • Live Download Progress")
+    return embed
+
+
 def format_yt_dlp_error(exc: Exception) -> str:
     """Convert raw yt-dlp exceptions into honest, user-friendly explanations."""
     msg = str(exc).lower()
@@ -298,7 +348,11 @@ class MediaDownloader:
             logger.warning("FFmpeg not found; some merged high-res streams may fall back.")
 
     async def download(
-        self, url: str, platform: str, upload_limit_bytes: int
+        self,
+        url: str,
+        platform: str,
+        upload_limit_bytes: int,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> DownloadResult:
         temp_dir = Path(tempfile.mkdtemp(prefix="ashh_"))
         try:
@@ -307,7 +361,7 @@ class MediaDownloader:
                 result.temp_dir = temp_dir
                 return result
 
-            # Primary extraction with yt-dlp
+            # Primary extraction with yt-dlp (single-pass for maximum speed)
             result = await asyncio.wait_for(
                 asyncio.to_thread(
                     self._download_with_ytdlp,
@@ -315,6 +369,7 @@ class MediaDownloader:
                     platform,
                     temp_dir,
                     upload_limit_bytes,
+                    progress_callback,
                 ),
                 timeout=DOWNLOAD_TIMEOUT_SECONDS,
             )
@@ -327,6 +382,8 @@ class MediaDownloader:
             if platform in {"Instagram", "Pinterest", "Pexels", "TikTok", "X (Twitter)", "Reddit"} or (
                 result.error_reason and "unsupported" in result.error_reason.lower()
             ):
+                if progress_callback:
+                    progress_callback({"stage": "Extracting Gallery..."})
                 gdl_result = await self._download_with_gallery_dl(
                     url, platform, temp_dir, upload_limit_bytes
                 )
@@ -359,9 +416,38 @@ class MediaDownloader:
         platform: str,
         temp_dir: Path,
         upload_limit_bytes: int,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> DownloadResult:
         outtmpl = str(temp_dir / "%(id).60s.%(ext)s")
         is_audio_platform = platform == "YouTube Music"
+
+        def _hook(d: dict[str, Any]) -> None:
+            if not progress_callback:
+                return
+            status = d.get("status")
+            if status == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                downloaded = d.get("downloaded_bytes") or 0
+                percent = (downloaded / total * 100.0) if total > 0 else 0.0
+                progress_callback(
+                    {
+                        "stage": "Downloading Media...",
+                        "percent": percent,
+                        "downloaded": downloaded,
+                        "total": total,
+                        "speed": d.get("speed"),
+                        "eta": d.get("eta"),
+                    }
+                )
+            elif status == "finished":
+                progress_callback(
+                    {
+                        "stage": "Finalizing & Merging...",
+                        "percent": 100.0,
+                        "downloaded": d.get("total_bytes") or 0,
+                        "total": d.get("total_bytes") or 0,
+                    }
+                )
 
         ydl_opts: dict[str, Any] = {
             "outtmpl": outtmpl,
@@ -369,10 +455,14 @@ class MediaDownloader:
             "max_filesize": MAX_LOCAL_FILESIZE_BYTES,
             "quiet": True,
             "no_warnings": True,
-            "socket_timeout": 20,
+            "socket_timeout": 15,
             "retries": 2,
+            "concurrent_fragment_downloads": 4,
+            "http_chunk_size": 10485760,
+            "cachedir": False,
             "restrictfilenames": True,
             "nocheckcertificate": False,
+            "progress_hooks": [_hook],
         }
 
         if self.ffmpeg_path:
@@ -399,7 +489,7 @@ class MediaDownloader:
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
+                info = ydl.extract_info(url, download=True)
                 if info is None:
                     return DownloadResult(
                         success=False,
@@ -407,7 +497,6 @@ class MediaDownloader:
                         error_reason="No media metadata was returned by the source.",
                     )
 
-                # If playlist/carousel entry, take up to first item safely
                 if "entries" in info and info["entries"]:
                     entries = [e for e in info["entries"] if e]
                     if not entries:
@@ -420,22 +509,6 @@ class MediaDownloader:
 
                 title = info.get("title")
                 direct_url = self._pick_direct_url(info)
-                est_size = info.get("filesize") or info.get("filesize_approx") or 0
-
-                if est_size and est_size > upload_limit_bytes and direct_url:
-                    return DownloadResult(
-                        success=False,
-                        platform=platform,
-                        content_type="Audio" if is_audio_platform else "Video",
-                        title=title,
-                        direct_url=direct_url,
-                        oversized=True,
-                        oversized_limit_mb=upload_limit_bytes / (1024 * 1024),
-                        file_size_mb=est_size / (1024 * 1024),
-                    )
-
-                # Perform actual download
-                info = ydl.extract_info(url, download=True)
                 files = self._collect_files(temp_dir)
                 if not files:
                     return DownloadResult(
@@ -456,7 +529,7 @@ class MediaDownloader:
                         platform=platform,
                         content_type=content_type,
                         title=title,
-                        direct_url=direct_url or self._pick_direct_url(info),
+                        direct_url=direct_url,
                         oversized=True,
                         oversized_limit_mb=upload_limit_bytes / (1024 * 1024),
                         file_size_mb=total_bytes / (1024 * 1024),
@@ -1039,7 +1112,49 @@ class AshhBot(commands.Bot):
         dedup_key: tuple[int, str],
     ) -> None:
         result: DownloadResult | None = None
+        progress_msg: discord.Message | None = None
+        loop = asyncio.get_running_loop()
+        last_update = 0.0
+
         try:
+            init_embed = build_progress_embed(
+                message.author, platform, stage="Extracting Media...", percent=0.0
+            )
+            try:
+                progress_msg = await message.channel.send(embed=init_embed)
+            except discord.HTTPException:
+                progress_msg = None
+
+            def _on_progress(data: dict[str, Any]) -> None:
+                nonlocal last_update
+                if not progress_msg:
+                    return
+                now = time.monotonic()
+                stage = data.get("stage", "Downloading Media...")
+                is_stage_change = stage != "Downloading Media..."
+                if not is_stage_change and (now - last_update) < PROGRESS_UPDATE_INTERVAL:
+                    return
+                last_update = now
+
+                embed = build_progress_embed(
+                    requester=message.author,
+                    platform=platform,
+                    stage=stage,
+                    percent=float(data.get("percent", 0.0)),
+                    downloaded_bytes=int(data.get("downloaded", 0)),
+                    total_bytes=int(data.get("total", 0)),
+                    speed_bps=data.get("speed"),
+                    eta_seconds=data.get("eta"),
+                )
+
+                async def _edit() -> None:
+                    try:
+                        await progress_msg.edit(embed=embed)
+                    except discord.HTTPException:
+                        pass
+
+                asyncio.run_coroutine_threadsafe(_edit(), loop)
+
             async with self.download_semaphore:
                 if not self.downloader:
                     return
@@ -1048,7 +1163,21 @@ class AshhBot(commands.Bot):
                     if message.guild
                     else DEFAULT_DISCORD_UPLOAD_LIMIT
                 )
-                result = await self.downloader.download(url, platform, upload_limit)
+                result = await self.downloader.download(
+                    url, platform, upload_limit, progress_callback=_on_progress
+                )
+
+            if progress_msg and result.success:
+                try:
+                    up_embed = build_progress_embed(
+                        message.author,
+                        platform,
+                        stage="Uploading to Discord...",
+                        percent=100.0,
+                    )
+                    await progress_msg.edit(embed=up_embed)
+                except discord.HTTPException:
+                    pass
 
             await self._send_result_message(message, result)
         except Exception as exc:
@@ -1061,6 +1190,8 @@ class AshhBot(commands.Bot):
         finally:
             self._active_urls.discard(dedup_key)
             self._recent_urls[dedup_key] = time.monotonic()
+            if progress_msg:
+                await self._safe_delete(progress_msg)
             await self._safe_delete(message)
             if result:
                 result.cleanup()

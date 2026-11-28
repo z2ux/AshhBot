@@ -82,11 +82,10 @@ AshhBot/
 | `DISCORD_TOKEN` | **Yes** | — | Your Discord bot token from the Developer Portal. |
 | `PORT` | No | `10000` | Port for the HTTP health-check server (set automatically by Render). |
 | `ASHH_CONFIG_PATH` | No | `config.json` | Local JSON file path used to persist `/setup` channel configuration. |
-| `ASHH_CHANNEL_CONFIG` | No | — | Optional JSON mapping `{"GUILD_ID": CHANNEL_ID}` to persist `/setup` across Render free-tier redeploys. |
-| `ASHH_MAX_CONCURRENT` | No | `3` | Maximum concurrent downloads. |
+| `ASHH_MAX_CONCURRENT` | No | `5` | Maximum concurrent downloads. |
 | `ASHH_DOWNLOAD_TIMEOUT` | No | `120` | Download timeout in seconds. |
 
-> **Note on Render Free Tier Persistence:** Render's free tier uses an ephemeral filesystem, which resets when a new deploy occurs. Setting `ASHH_CHANNEL_CONFIG` in Render's Environment Variables (e.g. `{"123456789012345678": 987654321098765432}`) ensures your channel configuration survives full redeployments without needing a paid disk or database.
+> **Channel Setup:** Simply run `/setup` in your Discord server and select your downloader channel from the dropdown — no manual channel ID configuration is needed.
 
 ---
 

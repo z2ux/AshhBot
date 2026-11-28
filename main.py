@@ -889,9 +889,11 @@ class SetupView(discord.ui.View):
 # Bot Core
 # ---------------------------------------------------------------------------
 class AshhBot(commands.Bot):
-    def __init__(self, config_store: ConfigStore) -> None:
+    def __init__(
+        self, config_store: ConfigStore, *, message_content_intent: bool = True
+    ) -> None:
         intents = discord.Intents.default()
-        intents.message_content = True
+        intents.message_content = message_content_intent
         intents.guilds = True
         intents.messages = True
 
@@ -986,6 +988,17 @@ class AshhBot(commands.Bot):
                 color=discord.Color.blurple(),
             )
             embed.set_footer(text=f"{BOT_NAME} • Admin Configuration")
+            if not self.intents.message_content:
+                embed.add_field(
+                    name="⚠️ Action Required: Enable Message Content Intent",
+                    value=(
+                        "Your bot is currently running in **fallback mode** because **Message Content Intent** "
+                        "is disabled in the Discord Developer Portal.\n"
+                        "Go to **Discord Developer Portal → Bot → Privileged Gateway Intents → Enable `Message Content Intent` → Save Changes**, "
+                        "then restart the service on Render so the bot can read links automatically without `@mention`."
+                    ),
+                    inline=False,
+                )
 
             view = SetupView(interaction.user.id, self.config_store)
             msg = await interaction.followup.send(embed=embed, view=view, ephemeral=True, wait=True)
@@ -1084,6 +1097,10 @@ class AshhBot(commands.Bot):
             isinstance(message.author, discord.Member)
             and message.author.guild_permissions.administrator
         )
+
+        # If Message Content Intent is disabled, Discord sends empty content unless @mentioned
+        if not self.intents.message_content and not message.content:
+            return
 
         urls = extract_urls(message.content)
         supported_items: list[tuple[str, str]] = []
@@ -1400,6 +1417,7 @@ async def async_main() -> None:
 
     try:
         synced_once = False
+        use_message_content = True
         while not stop_event.is_set():
             bot._commands_synced = synced_once
             try:
@@ -1419,17 +1437,18 @@ async def async_main() -> None:
                 break
             except discord.PrivilegedIntentsRequired:
                 synced_once = True
-                logger.critical(
-                    "MESSAGE CONTENT INTENT IS DISABLED! "
-                    "Go to https://discord.com/developers/applications/ -> Your App -> Bot -> "
-                    "Privileged Gateway Intents -> Enable 'Message Content Intent' -> Save Changes. "
-                    "Retrying connection in 30 seconds..."
-                )
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=30)
-                except asyncio.TimeoutError:
-                    bot = AshhBot(config_store)
+                if use_message_content:
+                    use_message_content = False
+                    logger.critical(
+                        "MESSAGE CONTENT INTENT IS DISABLED in Discord Developer Portal! "
+                        "Starting in fallback mode so /setup and /help work immediately. "
+                        "To enable automatic URL detection without @mentioning the bot: "
+                        "Discord Developer Portal -> Bot -> Privileged Gateway Intents -> "
+                        "Enable 'Message Content Intent' -> Save Changes, then restart Render."
+                    )
+                    bot = AshhBot(config_store, message_content_intent=False)
                     continue
+                raise
     finally:
         logger.info("Shutting down HTTP health server...")
         await health_runner.cleanup()

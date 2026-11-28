@@ -811,6 +811,7 @@ class SetupChannelSelect(discord.ui.ChannelSelect):
             )
             return
 
+        await interaction.response.defer()
         selected = self.values[0]
         channel = interaction.guild.get_channel(selected.id)
         await self.config_store.set_channel(interaction.guild.id, selected.id)
@@ -859,7 +860,7 @@ class SetupChannelSelect(discord.ui.ChannelSelect):
                     item.disabled = True
             self.view.stop()
 
-        await interaction.response.edit_message(embed=embed, view=self.view)
+        await interaction.edit_original_response(embed=embed, view=self.view)
 
 
 class SetupView(discord.ui.View):
@@ -931,6 +932,22 @@ class AshhBot(commands.Bot):
         )
 
     def _register_commands(self) -> None:
+        @self.tree.error
+        async def on_app_command_error(
+            interaction: discord.Interaction, error: app_commands.AppCommandError
+        ) -> None:
+            logger.exception("Slash command error: %s", error)
+            msg = "An unexpected error occurred while running this command."
+            if isinstance(error, app_commands.MissingPermissions):
+                msg = "You do not have permission to run this command."
+            try:
+                if interaction.response.is_done():
+                    await interaction.followup.send(msg, ephemeral=True)
+                else:
+                    await interaction.response.send_message(msg, ephemeral=True)
+            except discord.HTTPException:
+                pass
+
         @self.tree.command(
             name="setup",
             description="Configure the official ASHH BOT downloader channel (Admin only).",
@@ -938,8 +955,9 @@ class AshhBot(commands.Bot):
         @app_commands.guild_only()
         @app_commands.default_permissions(administrator=True)
         async def setup_command(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
             if not interaction.guild or not isinstance(interaction.user, discord.Member):
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     "This command can only be used inside a Discord server.",
                     ephemeral=True,
                 )
@@ -951,7 +969,7 @@ class AshhBot(commands.Bot):
                     description="Only server **Administrators** can run `/setup`.",
                     color=discord.Color.red(),
                 )
-                await interaction.response.send_message(embed=embed, ephemeral=True)
+                await interaction.followup.send(embed=embed, ephemeral=True)
                 return
 
             current_cid = self.config_store.get_channel(interaction.guild.id)
@@ -970,14 +988,15 @@ class AshhBot(commands.Bot):
             embed.set_footer(text=f"{BOT_NAME} • Admin Configuration")
 
             view = SetupView(interaction.user.id, self.config_store)
-            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-            view.message = await interaction.original_response()
+            msg = await interaction.followup.send(embed=embed, view=view, ephemeral=True, wait=True)
+            view.message = msg
 
         @self.tree.command(
             name="help",
             description="Learn how ASHH BOT works, supported platforms, and usage guidelines.",
         )
         async def help_command(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
             embed = discord.Embed(
                 title=f"{BOT_NAME} — Help & Documentation",
                 description=(
@@ -1026,7 +1045,7 @@ class AshhBot(commands.Bot):
                 inline=False,
             )
             embed.set_footer(text=f"{BOT_NAME} • Slash Commands: /setup, /help")
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.followup.send(embed=embed, ephemeral=True)
 
     def _is_rate_limited(self, user_id: int) -> bool:
         now = time.monotonic()

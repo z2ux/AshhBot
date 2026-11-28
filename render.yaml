@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: ashh-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: ASHH_CONFIG_PATH
+        value: config.json

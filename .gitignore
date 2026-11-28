@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+ENV/
+
+# Environment & Secrets
+.env
+.env.local
+*.key
+*.pem
+
+# Bot Runtime & Temporary Files
+config.json
+downloads/
+temp/
+tmp/
+*.log
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

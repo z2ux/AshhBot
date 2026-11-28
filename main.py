@@ -905,13 +905,16 @@ class AshhBot(commands.Bot):
         self._active_urls: set[tuple[int, str]] = set()
         self._recent_urls: dict[tuple[int, str], float] = {}
         self._user_requests: dict[int, list[float]] = defaultdict(list)
+        self._commands_synced = False
 
     async def setup_hook(self) -> None:
         self.http_session = aiohttp.ClientSession()
         self.downloader = MediaDownloader(self.http_session)
         self._register_commands()
-        synced = await self.tree.sync()
-        logger.info("Synced %d slash command(s).", len(synced))
+        if not self._commands_synced:
+            synced = await self.tree.sync()
+            self._commands_synced = True
+            logger.info("Synced %d slash command(s).", len(synced))
 
     async def close(self) -> None:
         if self.http_session and not self.http_session.closed:
@@ -1377,19 +1380,37 @@ async def async_main() -> None:
             pass
 
     try:
-        async with bot:
-            bot_task = asyncio.create_task(bot.start(token, reconnect=True))
-            stop_task = asyncio.create_task(stop_event.wait())
-            done, pending = await asyncio.wait(
-                {bot_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
-            )
-            for task in pending:
-                task.cancel()
-            for task in done:
-                if task is bot_task and not task.cancelled():
-                    exc = task.exception()
-                    if exc:
-                        raise exc
+        synced_once = False
+        while not stop_event.is_set():
+            bot._commands_synced = synced_once
+            try:
+                async with bot:
+                    bot_task = asyncio.create_task(bot.start(token, reconnect=True))
+                    stop_task = asyncio.create_task(stop_event.wait())
+                    done, pending = await asyncio.wait(
+                        {bot_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in pending:
+                        task.cancel()
+                    for task in done:
+                        if task is bot_task and not task.cancelled():
+                            exc = task.exception()
+                            if exc:
+                                raise exc
+                break
+            except discord.PrivilegedIntentsRequired:
+                synced_once = True
+                logger.critical(
+                    "MESSAGE CONTENT INTENT IS DISABLED! "
+                    "Go to https://discord.com/developers/applications/ -> Your App -> Bot -> "
+                    "Privileged Gateway Intents -> Enable 'Message Content Intent' -> Save Changes. "
+                    "Retrying connection in 30 seconds..."
+                )
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=30)
+                except asyncio.TimeoutError:
+                    bot = AshhBot(config_store)
+                    continue
     finally:
         logger.info("Shutting down HTTP health server...")
         await health_runner.cleanup()
